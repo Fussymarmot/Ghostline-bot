@@ -9,6 +9,7 @@ from urllib.parse import urlparse
 import yt_dlp
 from yt_dlp.networking.impersonate import ImpersonateTarget
 
+from app import tikwm
 from app.config import Settings
 
 logger = logging.getLogger(__name__)
@@ -51,6 +52,24 @@ def _safe_title(title: str) -> str:
     return (cleaned[:100] or "media")
 
 
+def _is_tiktok(url: str) -> bool:
+    host = (urlparse(url).hostname or "").lower().rstrip(".")
+    return host == "tiktok.com" or host.endswith(".tiktok.com")
+
+
+def _download_tiktok_fallback(url: str, kind: str, quality: str, folder: Path, settings: Settings) -> tuple[str, str, str]:
+    try:
+        path, title, artist = tikwm.download(
+            url, kind, quality, folder, settings.max_upload_mb * 1024 * 1024
+        )
+    except tikwm.TooLargeError as exc:
+        raise DownloadError(f"Источник превышает лимит {settings.max_upload_mb} МБ.") from exc
+    except Exception as exc:
+        logger.exception("TikWM fallback failed")
+        raise DownloadError("Не получилось скачать файл. Проверь ссылку и доступность видео.") from exc
+    return str(path), _safe_title(title), str(artist)
+
+
 def _download(url: str, kind: str, quality: str, root: str, settings: Settings) -> tuple[str, str, str]:
     folder = Path(root)
     opts = {
@@ -70,8 +89,7 @@ def _download(url: str, kind: str, quality: str, root: str, settings: Settings) 
     }
     if kind == "video":
         height = settings.video_max_height if quality == "best" else min(int(quality), settings.video_max_height)
-        host = (urlparse(url).hostname or "").lower().rstrip(".")
-        if host == "tiktok.com" or host.endswith(".tiktok.com"):
+        if _is_tiktok(url):
             # TikTok usually exposes one complete file. Keep its original
             # container and avoid remuxing it into a potentially invalid MP4.
             opts["format"] = "best"
@@ -121,6 +139,9 @@ def _download(url: str, kind: str, quality: str, root: str, settings: Settings) 
         raise
     except Exception as exc:
         logger.exception("yt-dlp download failed")
+        if settings.tiktok_fallback and _is_tiktok(url):
+            logger.info("Trying TikWM fallback for TikTok")
+            return _download_tiktok_fallback(url, kind, quality, folder, settings)
         message = str(exc)
         if "ffmpeg" in message.lower():
             raise DownloadError("Не найден FFmpeg. Установи ffmpeg и проверь, что он доступен в PATH.") from exc

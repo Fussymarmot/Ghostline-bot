@@ -15,6 +15,7 @@ class Settings:
     max_upload_mb: int
     video_max_height: int
     bot_api_base_url: str
+    tiktok_fallback: bool
 
 
 def load_settings() -> Settings:
@@ -33,6 +34,7 @@ def load_settings() -> Settings:
         max_upload_mb=max(1, int(os.getenv("MAX_UPLOAD_MB", default_upload_limit))),
         video_max_height=max(144, int(os.getenv("VIDEO_MAX_HEIGHT", "1440"))),
         bot_api_base_url=api_base,
+        tiktok_fallback=os.getenv("TIKTOK_FALLBACK", "1").strip() != "0",
     )
 
 
