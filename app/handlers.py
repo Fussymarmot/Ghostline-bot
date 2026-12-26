@@ -1,0 +1,386 @@
+import html
+import logging
+import re
+import secrets
+from contextlib import suppress
+from dataclasses import dataclass
+from urllib.parse import urlparse
+
+from aiogram import F, Router
+from aiogram.filters import Command, CommandStart
+from aiogram.types import (
+    BusinessConnection,
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+)
+from aiogram.types.input_file import FSInputFile
+
+from app.config import Settings
+from app.downloader import DownloadError, download_media, search_music, validate_url
+from app.storage import Storage
+
+router = Router()
+log = logging.getLogger(__name__)
+URL_RE = re.compile(r"https?://[^\s<>]+", re.IGNORECASE)
+
+
+@dataclass
+class DownloadJob:
+    url: str
+    title: str | None = None
+    source: str = "youtube"
+
+
+jobs: dict[str, DownloadJob] = {}
+
+
+def is_owner(user_id: int | None, settings: Settings) -> bool:
+    return user_id == settings.owner_id
+
+
+def token() -> str:
+    return secrets.token_urlsafe(6)
+
+
+def find_supported_url(text: str) -> str | None:
+    for candidate in URL_RE.findall(text):
+        candidate = candidate.rstrip(".,!?)]}")
+        try:
+            return validate_url(candidate)
+        except DownloadError:
+            continue
+    return None
+
+
+def source_name(url: str) -> str:
+    host = (urlparse(url).hostname or "").lower()
+    if "soundcloud.com" in host:
+        return "soundcloud"
+    if "tiktok.com" in host:
+        return "tiktok"
+    return "youtube"
+
+
+def format_keyboard(job_id: str, source: str) -> InlineKeyboardMarkup:
+    rows = []
+    if source != "soundcloud":
+        rows.append([InlineKeyboardButton(text="🎬 Видео", callback_data=f"fmt:{job_id}:v")])
+    rows.append([InlineKeyboardButton(text="🎵 Только звук", callback_data=f"fmt:{job_id}:a")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def quality_keyboard(job_id: str, kind: str) -> InlineKeyboardMarkup:
+    if kind == "video":
+        qualities = [("360p", "360"), ("480p", "480"), ("720p", "720"), ("1080p", "1080"), ("Лучшее", "best")]
+        prefix = "v"
+    else:
+        qualities = [("128 кбит/с", "128"), ("192 кбит/с", "192"), ("320 кбит/с", "320")]
+        prefix = "a"
+    rows = [
+        [InlineKeyboardButton(text=label, callback_data=f"qual:{job_id}:{prefix}:{value}")]
+        for label, value in qualities
+    ]
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def songs_keyboard(job_id: str, songs: list[dict[str, str]]) -> InlineKeyboardMarkup:
+    rows = []
+    for index, song in enumerate(songs):
+        job_key = f"{job_id}.{index}"
+        jobs[job_key] = DownloadJob(song["url"], song["title"], "youtube")
+        rows.append([
+            InlineKeyboardButton(
+                text=f"🎵 {song['title'][:55]}", callback_data=f"song:{job_id}:{index}"
+            )
+        ])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def attribution(message: Message) -> str:
+    sender = message.from_user
+    if sender is None:
+        return "Источник: участник чата"
+    name = sender.full_name or "участник чата"
+    if sender.username:
+        label = f"@{html.escape(sender.username)}"
+        href = f"https://t.me/{sender.username}"
+    else:
+        label = html.escape(name)
+        href = f"tg://user?id={sender.id}"
+    return f'Отправил(а): <a href="{href}">{label}</a>'
+
+
+async def start_download(
+    bot,
+    settings: Settings,
+    url: str,
+    kind: str,
+    quality: str,
+    chat_id: int,
+    *,
+    caption: str | None = None,
+    business_connection_id: str | None = None,
+    error_reply_to: int | None = None,
+) -> bool:
+    temp = None
+    try:
+        validate_url(url)
+        temp, path, title, artist = await download_media(url, kind, quality, settings)
+        upload = FSInputFile(path, filename=f"{title}.{'mp4' if kind == 'video' else 'mp3'}")
+        kwargs = {"business_connection_id": business_connection_id} if business_connection_id else {}
+        if kind == "video":
+            await bot.send_video(chat_id=chat_id, video=upload, caption=caption, **kwargs)
+        else:
+            await bot.send_audio(
+                chat_id=chat_id,
+                audio=upload,
+                title=title[:64],
+                performer=artist[:64],
+                caption=caption,
+                **kwargs,
+            )
+        return True
+    except DownloadError as exc:
+        await bot.send_message(
+            chat_id,
+            str(exc),
+            reply_to_message_id=error_reply_to,
+            business_connection_id=business_connection_id,
+        )
+        return False
+    except Exception:
+        log.exception("Media delivery failed for chat %s", chat_id)
+        with suppress(Exception):
+            await bot.send_message(
+                chat_id,
+                "Не удалось отправить файл. Проверь лимит Bot API и разрешения бота в этом чате.",
+                reply_to_message_id=error_reply_to,
+                business_connection_id=business_connection_id,
+            )
+        return False
+    finally:
+        if temp is not None:
+            temp.cleanup()
+
+
+async def handle_group_link(message: Message, bot, settings: Settings, url: str) -> None:
+    raw_text = (message.text or message.caption or "").lower().strip()
+    kind = "music" if source_name(url) == "soundcloud" or raw_text.startswith((".music", "/music")) else "video"
+    caption = attribution(message)
+    sent = await start_download(
+        bot,
+        settings,
+        url,
+        kind,
+        "best" if kind == "video" else "320",
+        message.chat.id,
+        caption=caption,
+        error_reply_to=message.message_id,
+    )
+    if not sent:
+        return
+    try:
+        await bot.delete_message(message.chat.id, message.message_id)
+    except Exception:
+        log.exception("Could not delete source message %s in chat %s", message.message_id, message.chat.id)
+        with suppress(Exception):
+            await message.reply("Медиа отправлено, но ссылку удалить не получилось. Дай боту право удалять сообщения.")
+
+
+async def handle_business_link(message: Message, bot, settings: Settings, url: str) -> None:
+    connection_id = message.business_connection_id
+    if not connection_id:
+        return
+    raw_text = (message.text or message.caption or "").lower().strip()
+    kind = "music" if source_name(url) == "soundcloud" or raw_text.startswith((".music", "/music")) else "video"
+    sent = await start_download(
+        bot,
+        settings,
+        url,
+        kind,
+        "best" if kind == "video" else "320",
+        message.chat.id,
+        caption=attribution(message),
+        business_connection_id=connection_id,
+    )
+    if not sent:
+        return
+    try:
+        await bot.delete_business_messages(
+            business_connection_id=connection_id,
+            message_ids=[message.message_id],
+        )
+    except Exception:
+        log.exception("Could not delete source business message %s", message.message_id)
+
+
+@router.message(CommandStart())
+async def cmd_start(message: Message, settings: Settings) -> None:
+    if not is_owner(message.from_user.id if message.from_user else None, settings):
+        return
+    await message.answer(
+        "Пришли ссылку на YouTube, TikTok или SoundCloud — предложу формат и качество.\n"
+        "Напиши название или исполнителя — найду песни.\n\n"
+        "В разрешённой группе включи обработку командой /chat_enable."
+    )
+
+
+@router.message(Command("help"))
+async def help_command(message: Message, settings: Settings) -> None:
+    if not is_owner(message.from_user.id if message.from_user else None, settings):
+        return
+    await message.answer(
+        "Пришли ссылку, чтобы выбрать видео или аудио и качество. Текстом можно искать песню.\n"
+        "В группах админ включает бота командой /chat_enable и выключает /chat_disable.\n"
+        "Список разрешённых групп: /chats"
+    )
+
+
+@router.message(Command("chat_enable"))
+async def enable_group(message: Message, settings: Settings, storage: Storage) -> None:
+    if not is_owner(message.from_user.id if message.from_user else None, settings):
+        return
+    if message.chat.type not in {"group", "supergroup"}:
+        await message.answer("Эту команду нужно отправить в группе, которую разрешаешь.")
+        return
+    await storage.set_chat(message.chat.id, message.chat.title or str(message.chat.id), True)
+    await message.answer("Группа включена. Теперь ссылки будут скачиваться автоматически.")
+
+
+@router.message(Command("chat_disable"))
+async def disable_group(message: Message, settings: Settings, storage: Storage) -> None:
+    if not is_owner(message.from_user.id if message.from_user else None, settings):
+        return
+    if message.chat.type not in {"group", "supergroup"}:
+        await message.answer("Эту команду нужно отправить в группе.")
+        return
+    await storage.set_chat(message.chat.id, message.chat.title or str(message.chat.id), False)
+    await message.answer("Группа выключена.")
+
+
+@router.message(Command("chats"))
+async def list_allowed_chats(message: Message, settings: Settings, storage: Storage) -> None:
+    if not is_owner(message.from_user.id if message.from_user else None, settings):
+        return
+    chats = await storage.list_chats()
+    if not chats:
+        await message.answer("Пока нет включённых групп. Добавь бота в группу и отправь там /chat_enable.")
+        return
+    await message.answer("Включённые группы:\n" + "\n".join(f"• {html.escape(title)} — <code>{chat_id}</code>" for chat_id, title in chats))
+
+
+@router.callback_query(F.data.startswith("fmt:"))
+async def choose_format(query: CallbackQuery, settings: Settings) -> None:
+    if not is_owner(query.from_user.id, settings):
+        await query.answer("Нет доступа", show_alert=True)
+        return
+    _, job_id, kind_code = query.data.split(":")
+    if job_id not in jobs or query.message is None:
+        await query.answer("Запрос устарел. Пришли ссылку заново.", show_alert=True)
+        return
+    kind = "video" if kind_code == "v" else "music"
+    await query.message.edit_text(
+        "Выбери качество видео:" if kind == "video" else "Выбери качество звука:",
+        reply_markup=quality_keyboard(job_id, kind),
+    )
+    await query.answer()
+
+
+@router.callback_query(F.data.startswith("song:"))
+async def choose_song(query: CallbackQuery, settings: Settings) -> None:
+    if not is_owner(query.from_user.id, settings):
+        await query.answer("Нет доступа", show_alert=True)
+        return
+    _, job_id, index_text = query.data.split(":")
+    song = jobs.get(f"{job_id}.{index_text}")
+    if song is None or query.message is None:
+        await query.answer("Результат устарел. Напиши запрос ещё раз.", show_alert=True)
+        return
+    jobs[job_id] = song
+    await query.message.edit_text(
+        f"Выбрано: {html.escape(song.title or 'песня')}\nЧто скачать?",
+        reply_markup=format_keyboard(job_id, song.source),
+    )
+    await query.answer()
+
+
+@router.callback_query(F.data.startswith("qual:"))
+async def choose_quality(query: CallbackQuery, bot, settings: Settings) -> None:
+    if not is_owner(query.from_user.id, settings):
+        await query.answer("Нет доступа", show_alert=True)
+        return
+    _, job_id, kind_code, quality = query.data.split(":")
+    job = jobs.pop(job_id, None)
+    if job is None or query.message is None:
+        await query.answer("Запрос устарел. Пришли ссылку заново.", show_alert=True)
+        return
+    kind = "video" if kind_code == "v" else "music"
+    await query.message.edit_text("Скачиваю и отправляю…")
+    await query.answer()
+    await start_download(bot, settings, job.url, kind, quality, query.message.chat.id)
+    for key in [key for key in jobs if key.startswith(job_id + ".")]:
+        jobs.pop(key, None)
+
+
+@router.message(F.chat.type == "private", F.text)
+async def private_text(message: Message, bot, settings: Settings) -> None:
+    if not is_owner(message.from_user.id if message.from_user else None, settings):
+        return
+    text = (message.text or "").strip()
+    url = find_supported_url(text)
+    if url:
+        job_id = token()
+        source = source_name(url)
+        jobs[job_id] = DownloadJob(url, source=source)
+        await message.answer(
+            "Выбери видео или только звук:",
+            reply_markup=format_keyboard(job_id, source),
+        )
+        return
+    if text.startswith("/"):
+        return
+    await message.answer("Ищу музыку…")
+    try:
+        results = await search_music(text, settings)
+    except DownloadError as exc:
+        await message.answer(str(exc))
+        return
+    if not results:
+        await message.answer("Не нашёл песен по этому запросу. Попробуй написать название и исполнителя.")
+        return
+    job_id = token()
+    await message.answer("Выбери песню:", reply_markup=songs_keyboard(job_id, results))
+
+
+@router.message(F.chat.type.in_({"group", "supergroup"}), F.text | F.caption)
+async def group_link(message: Message, bot, settings: Settings, storage: Storage) -> None:
+    if not await storage.is_chat_allowed(message.chat.id):
+        return
+    text = message.text or message.caption or ""
+    url = find_supported_url(text)
+    if url:
+        await handle_group_link(message, bot, settings, url)
+
+
+@router.business_connection()
+async def business_connection_update(event: BusinessConnection, settings: Settings, storage: Storage) -> None:
+    owner_id = event.user.id
+    if owner_id != settings.owner_id:
+        log.warning("Ignoring Business connection for non-owner Telegram ID %s", owner_id)
+        await storage.save_connection(event.id, owner_id, False)
+        return
+    await storage.save_connection(event.id, owner_id, event.is_enabled)
+    log.info("Business connection %s enabled=%s", event.id, event.is_enabled)
+
+
+@router.business_message(F.text | F.caption)
+async def business_message(message: Message, bot, settings: Settings, storage: Storage) -> None:
+    connection_id = message.business_connection_id
+    if not connection_id or not await storage.is_enabled(connection_id, settings.owner_id):
+        return
+    url = find_supported_url(message.text or message.caption or "")
+    if url:
+        await handle_business_link(message, bot, settings, url)
+

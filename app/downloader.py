@@ -1,0 +1,140 @@
+import asyncio
+import re
+import tempfile
+from pathlib import Path
+from urllib.parse import urlparse
+
+import yt_dlp
+
+from app.config import Settings
+
+ALLOWED_HOSTS = (
+    "youtube.com",
+    "youtu.be",
+    "youtube-nocookie.com",
+    "tiktok.com",
+    "soundcloud.com",
+)
+
+
+class DownloadError(Exception):
+    pass
+
+
+def validate_url(url: str) -> str:
+    value = url.strip().strip("<>")
+    parsed = urlparse(value)
+    host = (parsed.hostname or "").lower().rstrip(".")
+    if parsed.scheme not in {"http", "https"} or not any(
+        host == allowed or host.endswith("." + allowed) for allowed in ALLOWED_HOSTS
+    ):
+        raise DownloadError("Поддерживаются ссылки YouTube, TikTok и SoundCloud.")
+    return value
+
+
+def _safe_title(title: str) -> str:
+    cleaned = re.sub(r"[^\w .()-]+", "_", title, flags=re.UNICODE).strip(" ._")
+    return (cleaned[:100] or "media")
+
+
+def _download(url: str, kind: str, quality: str, root: str, settings: Settings) -> tuple[str, str, str]:
+    folder = Path(root)
+    opts = {
+        "outtmpl": str(folder / "%(title).120B [%(id)s].%(ext)s"),
+        "noplaylist": True,
+        "quiet": True,
+        "no_warnings": True,
+        "restrictfilenames": False,
+        "windowsfilenames": True,
+        "overwrites": True,
+        "retries": 3,
+        "fragment_retries": 3,
+        "socket_timeout": 30,
+        "max_filesize": settings.max_upload_mb * 1024 * 1024,
+    }
+    if kind == "video":
+        height = settings.video_max_height if quality == "best" else min(int(quality), settings.video_max_height)
+        opts.update(
+            {
+                "format": f"bv*[height<={height}][ext=mp4]+ba[ext=m4a]/b[height<={height}][ext=mp4]/best[height<={height}]",
+                "merge_output_format": "mp4",
+            }
+        )
+    else:
+        opts.update(
+            {
+                "format": "bestaudio/best",
+                "writethumbnail": True,
+                "embedthumbnail": True,
+                "addmetadata": True,
+                "convertthumbnails": "jpg",
+                "postprocessors": [
+                    {"key": "FFmpegExtractAudio", "preferredcodec": "mp3", "preferredquality": quality}
+                ],
+            }
+        )
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(url, download=True)
+            filename = ydl.prepare_filename(info)
+            if kind == "music":
+                filename = str(Path(filename).with_suffix(".mp3"))
+            path = Path(filename)
+            if not path.exists():
+                candidates = [p for p in folder.iterdir() if p.is_file()]
+                if not candidates:
+                    raise DownloadError("Загрузчик не создал файл.")
+                path = candidates[0]
+            if path.stat().st_size > settings.max_upload_mb * 1024 * 1024:
+                raise DownloadError(
+                    f"Файл больше лимита {settings.max_upload_mb} МБ Telegram Bot API."
+                )
+            artist = info.get("artist") or info.get("artists") or info.get("creator") or info.get("uploader") or "Неизвестный исполнитель"
+            if isinstance(artist, (list, tuple)):
+                artist = ", ".join(str(name) for name in artist if name)
+            return str(path), _safe_title(info.get("track") or info.get("title") or "media"), str(artist)
+    except DownloadError:
+        raise
+    except Exception as exc:
+        message = str(exc)
+        if "ffmpeg" in message.lower():
+            raise DownloadError("Не найден FFmpeg. Установи ffmpeg и проверь, что он доступен в PATH.") from exc
+        if "too large" in message.lower() or "filesize" in message.lower():
+            raise DownloadError(f"Источник превышает лимит {settings.max_upload_mb} МБ.") from exc
+        raise DownloadError("Не получилось скачать файл. Проверь ссылку и доступность видео.") from exc
+
+
+async def download_media(url: str, kind: str, quality: str, settings: Settings) -> tuple[tempfile.TemporaryDirectory, str, str, str]:
+    safe_url = validate_url(url)
+    temp = tempfile.TemporaryDirectory(prefix="ghostline-")
+    try:
+        path, title, artist = await asyncio.to_thread(_download, safe_url, kind, quality, temp.name, settings)
+        return temp, path, title, artist
+    except Exception:
+        temp.cleanup()
+        raise
+
+
+async def search_music(query: str, settings: Settings) -> list[dict[str, str]]:
+    def run() -> list[dict[str, str]]:
+        opts = {"quiet": True, "no_warnings": True, "extract_flat": True, "skip_download": True, "noplaylist": True}
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                result = ydl.extract_info(f"ytsearch5:{query}", download=False)
+            entries = result.get("entries", []) if result else []
+            return [
+                {
+                    "id": str(item.get("id", "")),
+                    "title": _safe_title(item.get("title") or "Без названия"),
+                    "url": f"https://www.youtube.com/watch?v={item.get('id', '')}",
+                }
+                for item in entries[:5]
+                if item.get("id")
+            ]
+        except Exception as exc:
+            raise DownloadError("Поиск временно не сработал. Попробуй ещё раз.") from exc
+
+    if not query.strip():
+        raise DownloadError("Напиши название песни или исполнителя.")
+    return await asyncio.to_thread(run)
+
