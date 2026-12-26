@@ -1,4 +1,6 @@
 import asyncio
+import importlib.util
+import logging
 import re
 import tempfile
 from pathlib import Path
@@ -7,6 +9,17 @@ from urllib.parse import urlparse
 import yt_dlp
 
 from app.config import Settings
+
+logger = logging.getLogger(__name__)
+
+
+def _browser_impersonation_opts() -> dict[str, str]:
+    # curl-cffi is an optional yt-dlp dependency. Keep the previous downloader
+    # behavior if a deployment has not installed the updated requirements yet.
+    if importlib.util.find_spec("curl_cffi") is None:
+        logger.warning("curl-cffi is not installed; downloading without Chrome impersonation")
+        return {}
+    return {"impersonate": "chrome"}
 
 ALLOWED_HOSTS = (
     "youtube.com",
@@ -52,7 +65,7 @@ def _download(url: str, kind: str, quality: str, root: str, settings: Settings) 
         "socket_timeout": 30,
         "max_filesize": settings.max_upload_mb * 1024 * 1024,
         # Match a real Chrome TLS/HTTP fingerprint where yt-dlp supports it.
-        "impersonate": "chrome",
+        **_browser_impersonation_opts(),
     }
     if kind == "video":
         height = settings.video_max_height if quality == "best" else min(int(quality), settings.video_max_height)
@@ -98,6 +111,7 @@ def _download(url: str, kind: str, quality: str, root: str, settings: Settings) 
     except DownloadError:
         raise
     except Exception as exc:
+        logger.exception("yt-dlp download failed")
         message = str(exc)
         if "ffmpeg" in message.lower():
             raise DownloadError("Не найден FFmpeg. Установи ffmpeg и проверь, что он доступен в PATH.") from exc
@@ -125,7 +139,7 @@ async def search_music(query: str, settings: Settings) -> list[dict[str, str]]:
             "extract_flat": True,
             "skip_download": True,
             "noplaylist": True,
-            "impersonate": "chrome",
+            **_browser_impersonation_opts(),
         }
         try:
             with yt_dlp.YoutubeDL(opts) as ydl:
@@ -141,6 +155,7 @@ async def search_music(query: str, settings: Settings) -> list[dict[str, str]]:
                 if item.get("id")
             ]
         except Exception as exc:
+            logger.exception("yt-dlp music search failed")
             raise DownloadError("Поиск временно не сработал. Попробуй ещё раз.") from exc
 
     if not query.strip():
