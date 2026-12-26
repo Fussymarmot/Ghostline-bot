@@ -16,6 +16,7 @@ class Settings:
     video_max_height: int
     bot_api_base_url: str
     tiktok_fallback: bool
+    tiktok_proxy: str | None
 
 
 def load_settings() -> Settings:
@@ -35,6 +36,7 @@ def load_settings() -> Settings:
         video_max_height=max(144, int(os.getenv("VIDEO_MAX_HEIGHT", "1440"))),
         bot_api_base_url=api_base,
         tiktok_fallback=os.getenv("TIKTOK_FALLBACK", "1").strip() != "0",
+        tiktok_proxy=os.getenv("TIKTOK_PROXY", "").strip() or None,
     )
 
 

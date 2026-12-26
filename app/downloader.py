@@ -60,7 +60,7 @@ def _is_tiktok(url: str) -> bool:
 def _download_tiktok_fallback(url: str, kind: str, quality: str, folder: Path, settings: Settings) -> tuple[str, str, str]:
     try:
         path, title, artist = tikwm.download(
-            url, kind, quality, folder, settings.max_upload_mb * 1024 * 1024
+            url, kind, quality, folder, settings.max_upload_mb * 1024 * 1024, settings.tiktok_proxy
         )
     except tikwm.TooLargeError as exc:
         raise DownloadError(f"Источник превышает лимит {settings.max_upload_mb} МБ.") from exc
@@ -90,9 +90,13 @@ def _download(url: str, kind: str, quality: str, root: str, settings: Settings) 
     if kind == "video":
         height = settings.video_max_height if quality == "best" else min(int(quality), settings.video_max_height)
         if _is_tiktok(url):
-            # TikTok usually exposes one complete file. Keep its original
-            # container and avoid remuxing it into a potentially invalid MP4.
-            opts["format"] = "best"
+            limit = settings.max_upload_mb * 1024 * 1024
+            opts["format"] = (
+                f"bv*[ext=mp4][filesize<{limit}]+ba[ext=m4a]/"
+                f"b[ext=mp4][filesize<{limit}]/"
+                "bv*+ba/b"
+            )
+            opts["merge_output_format"] = "mp4"
         else:
             opts.update(
                 {
@@ -115,10 +119,16 @@ def _download(url: str, kind: str, quality: str, root: str, settings: Settings) 
                 ],
             }
         )
+    if _is_tiktok(url):
+        opts["outtmpl"] = str(folder / "%(id)s.%(ext)s")
+        opts["restrictfilenames"] = True
+        if settings.tiktok_proxy:
+            opts["proxy"] = settings.tiktok_proxy
     try:
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(url, download=True)
-            filename = ydl.prepare_filename(info)
+            downloads = info.get("requested_downloads") or []
+            filename = (downloads[-1].get("filepath") if downloads else None) or ydl.prepare_filename(info)
             if kind == "music":
                 filename = str(Path(filename).with_suffix(".mp3"))
             path = Path(filename)

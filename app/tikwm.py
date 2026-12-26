@@ -54,9 +54,12 @@ def _to_mp3(source: Path, cover: Path | None, target: Path, quality: str, title:
     subprocess.run(command, check=True, timeout=180)
 
 
-def download(url: str, kind: str, quality: str, folder: Path, max_bytes: int) -> tuple[Path, str, str]:
+def download(url: str, kind: str, quality: str, folder: Path, max_bytes: int, proxy: str | None = None) -> tuple[Path, str, str]:
     """Return (file path, title, artist)."""
-    with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True, "socket_timeout": 30}) as ydl:
+    opts = {"quiet": True, "no_warnings": True, "socket_timeout": 30}
+    if proxy:
+        opts["proxy"] = proxy
+    with yt_dlp.YoutubeDL(opts) as ydl:
         response = ydl.urlopen(Request(f"{API_URL}?{urlencode({'url': url, 'hd': 1})}"))
         try:
             payload = json.loads(response.read())
