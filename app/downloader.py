@@ -51,6 +51,8 @@ def _download(url: str, kind: str, quality: str, root: str, settings: Settings) 
         "fragment_retries": 3,
         "socket_timeout": 30,
         "max_filesize": settings.max_upload_mb * 1024 * 1024,
+        # Match a real Chrome TLS/HTTP fingerprint where yt-dlp supports it.
+        "impersonate": "chrome",
     }
     if kind == "video":
         height = settings.video_max_height if quality == "best" else min(int(quality), settings.video_max_height)
@@ -117,7 +119,14 @@ async def download_media(url: str, kind: str, quality: str, settings: Settings) 
 
 async def search_music(query: str, settings: Settings) -> list[dict[str, str]]:
     def run() -> list[dict[str, str]]:
-        opts = {"quiet": True, "no_warnings": True, "extract_flat": True, "skip_download": True, "noplaylist": True}
+        opts = {
+            "quiet": True,
+            "no_warnings": True,
+            "extract_flat": True,
+            "skip_download": True,
+            "noplaylist": True,
+            "impersonate": "chrome",
+        }
         try:
             with yt_dlp.YoutubeDL(opts) as ydl:
                 result = ydl.extract_info(f"ytsearch5:{query}", download=False)
