@@ -2,6 +2,7 @@ import asyncio
 import importlib.util
 import logging
 import re
+import subprocess
 import tempfile
 from pathlib import Path
 from urllib.parse import urlparse
@@ -9,7 +10,7 @@ from urllib.parse import urlparse
 import yt_dlp
 from yt_dlp.networking.impersonate import ImpersonateTarget
 
-from app import tikwm
+from app import media, tikwm
 from app.config import Settings
 
 logger = logging.getLogger(__name__)
@@ -67,7 +68,23 @@ def _download_tiktok_fallback(url: str, kind: str, quality: str, folder: Path, s
     except Exception as exc:
         logger.exception("TikWM fallback failed")
         raise DownloadError("Не получилось скачать файл. Проверь ссылку и доступность видео.") from exc
+    if kind == "video":
+        path = _finalize_tiktok_video(path, settings)
+        if path is None:
+            raise DownloadError("TikTok отдал файл без видео. Возможно, это фото-пост или видео недоступно.")
     return str(path), _safe_title(title), str(artist)
+
+
+def _finalize_tiktok_video(path: str | Path, settings: Settings) -> Path | None:
+    """Return a file Telegram can play, or None if the download has no usable video."""
+    try:
+        result = media.make_telegram_compatible(path)
+    except (subprocess.SubprocessError, OSError):
+        logger.exception("Could not convert TikTok video")
+        return None
+    if result is not None and result.stat().st_size > settings.max_upload_mb * 1024 * 1024:
+        raise DownloadError(f"Файл больше лимита {settings.max_upload_mb} МБ Telegram Bot API.")
+    return result
 
 
 def _download(url: str, kind: str, quality: str, root: str, settings: Settings) -> tuple[str, str, str]:
@@ -137,6 +154,11 @@ def _download(url: str, kind: str, quality: str, root: str, settings: Settings) 
                 if not candidates:
                     raise DownloadError("Загрузчик не создал файл.")
                 path = candidates[0]
+            if kind == "video" and _is_tiktok(url):
+                path = _finalize_tiktok_video(path, settings)
+                if path is None:
+                    # Handled below like any yt-dlp failure, so the fallback gets a chance.
+                    raise RuntimeError("yt-dlp downloaded a file without playable video")
             if path.stat().st_size > settings.max_upload_mb * 1024 * 1024:
                 raise DownloadError(
                     f"Файл больше лимита {settings.max_upload_mb} МБ Telegram Bot API."

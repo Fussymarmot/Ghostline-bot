@@ -1,3 +1,4 @@
+import asyncio
 import html
 import logging
 import re
@@ -17,6 +18,7 @@ from aiogram.types import (
 )
 from aiogram.types.input_file import FSInputFile
 
+from app import media
 from app.config import Settings
 from app.downloader import DownloadError, download_media, search_music, validate_url
 from app.storage import Storage
@@ -131,7 +133,16 @@ async def start_download(
         upload = FSInputFile(path, filename=f"{title}.{'mp4' if kind == 'video' else 'mp3'}")
         kwargs = {"business_connection_id": business_connection_id} if business_connection_id else {}
         if kind == "video":
-            await bot.send_video(chat_id=chat_id, video=upload, caption=caption, **kwargs)
+            info = await asyncio.to_thread(media.probe, path)
+            if info:
+                kwargs.update(
+                    duration=max(1, round(info["duration"])),
+                    width=info["width"],
+                    height=info["height"],
+                )
+            await bot.send_video(
+                chat_id=chat_id, video=upload, caption=caption, supports_streaming=True, **kwargs
+            )
         else:
             await bot.send_audio(
                 chat_id=chat_id,
