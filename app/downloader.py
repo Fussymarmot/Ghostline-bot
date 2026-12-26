@@ -72,7 +72,9 @@ def _download(url: str, kind: str, quality: str, root: str, settings: Settings) 
         height = settings.video_max_height if quality == "best" else min(int(quality), settings.video_max_height)
         opts.update(
             {
-                "format": f"bv*[height<={height}][ext=mp4]+ba[ext=m4a]/b[height<={height}][ext=mp4]/best[height<={height}]",
+                # Prefer MP4-compatible streams under the requested height,
+                # then fall back to any format the extractor actually exposes.
+                "format": f"bv*[height<={height}]+ba/b[height<={height}]/best",
                 "merge_output_format": "mp4",
             }
         )
