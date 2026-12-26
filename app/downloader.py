@@ -70,14 +70,20 @@ def _download(url: str, kind: str, quality: str, root: str, settings: Settings) 
     }
     if kind == "video":
         height = settings.video_max_height if quality == "best" else min(int(quality), settings.video_max_height)
-        opts.update(
-            {
-                # Prefer MP4-compatible streams under the requested height,
-                # then fall back to any format the extractor actually exposes.
-                "format": f"bv*[height<={height}]+ba/b[height<={height}]/best",
-                "merge_output_format": "mp4",
-            }
-        )
+        host = (urlparse(url).hostname or "").lower().rstrip(".")
+        if host == "tiktok.com" or host.endswith(".tiktok.com"):
+            # TikTok usually exposes one complete file. Keep its original
+            # container and avoid remuxing it into a potentially invalid MP4.
+            opts["format"] = "best"
+        else:
+            opts.update(
+                {
+                    # Prefer streams under the requested height, then use any
+                    # available single-file format as a fallback.
+                    "format": f"bv*[height<={height}]+ba/b[height<={height}]/best",
+                    "merge_output_format": "mp4",
+                }
+            )
     else:
         opts.update(
             {
