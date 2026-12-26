@@ -3,8 +3,10 @@ import html
 import logging
 import re
 import secrets
+import tempfile
 from contextlib import suppress
 from dataclasses import dataclass
+from pathlib import Path
 from urllib.parse import urlparse
 
 from aiogram import F, Router
@@ -76,6 +78,7 @@ def format_keyboard(job_id: str, source: str) -> InlineKeyboardMarkup:
     rows = []
     if source != "soundcloud":
         rows.append([InlineKeyboardButton(text="🎬 Видео", callback_data=f"fmt:{job_id}:v")])
+        rows.append([InlineKeyboardButton(text="⭕ Кружок", callback_data=f"fmt:{job_id}:n")])
     rows.append([InlineKeyboardButton(text="🎵 Только звук", callback_data=f"fmt:{job_id}:a")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
@@ -147,6 +150,24 @@ async def send_photo_post(bot, chat_id: int, paths: list[str], title: str, artis
             )
 
 
+async def send_as_video_note(bot, chat_id: int, source: Path, kwargs: dict) -> None:
+    target = source.with_name("note.mp4")
+    await asyncio.to_thread(media.make_video_note, source, target)
+    info = await asyncio.to_thread(media.probe, target)
+    if info is None:
+        raise DownloadError("Не получилось сделать кружок из этого видео.")
+    await bot.send_video_note(
+        chat_id=chat_id,
+        video_note=FSInputFile(target),
+        duration=max(1, round(info["duration"])),
+        length=media.VIDEO_NOTE_SIZE,
+        **kwargs,
+    )
+    original = await asyncio.to_thread(media.probe, source)
+    if original and original["duration"] > media.VIDEO_NOTE_MAX_SECONDS + 1:
+        await bot.send_message(chat_id, "Кружок ограничен 60 секундами, поэтому взял первую минуту.", **kwargs)
+
+
 async def start_download(
     bot,
     settings: Settings,
@@ -162,8 +183,15 @@ async def start_download(
     temp = None
     try:
         validate_url(url)
-        temp, path, title, artist = await download_media(url, kind, quality, settings)
+        # A video note is made from an ordinary video download.
+        download_kind = "video" if kind == "note" else kind
+        temp, path, title, artist = await download_media(url, download_kind, quality, settings)
         kwargs = {"business_connection_id": business_connection_id} if business_connection_id else {}
+        if kind == "note":
+            if isinstance(path, list):
+                raise DownloadError("Это фото-пост, кружок из него сделать нельзя.")
+            await send_as_video_note(bot, chat_id, Path(path), kwargs)
+            return True
         if isinstance(path, list):
             await send_photo_post(bot, chat_id, path, title, artist, caption, kwargs)
             return True
@@ -272,7 +300,8 @@ async def cmd_start(message: Message, settings: Settings) -> None:
         return
     await message.answer(
         "Пришли ссылку на YouTube, TikTok или SoundCloud — предложу формат и качество.\n"
-        "Напиши название или исполнителя — найду песни.\n\n"
+        "Напиши название или исполнителя — найду песни.\n"
+        "Отправь видео — сделаю из него кружок.\n\n"
         "В разрешённой группе включи обработку командой /chat_enable."
     )
 
@@ -322,13 +351,20 @@ async def list_allowed_chats(message: Message, settings: Settings, storage: Stor
 
 
 @router.callback_query(F.data.startswith("fmt:"))
-async def choose_format(query: CallbackQuery, settings: Settings) -> None:
+async def choose_format(query: CallbackQuery, bot, settings: Settings) -> None:
     if not is_owner(query.from_user.id, settings):
         await query.answer("Нет доступа", show_alert=True)
         return
     _, job_id, kind_code = query.data.split(":")
     if job_id not in jobs or query.message is None:
         await query.answer("Запрос устарел. Пришли ссылку заново.", show_alert=True)
+        return
+    if kind_code == "n":
+        # No quality menu: a video note is always a 640x640 square.
+        job = jobs.pop(job_id)
+        await query.message.edit_text("Делаю кружок…")
+        await query.answer()
+        await start_download(bot, settings, job.url, "note", "720", query.message.chat.id)
         return
     kind = "video" if kind_code == "v" else "music"
     await query.message.edit_text(
@@ -374,6 +410,41 @@ async def choose_quality(query: CallbackQuery, bot, settings: Settings) -> None:
         jobs.pop(key, None)
 
 
+@router.message(F.chat.type == "private", F.video | F.animation | F.document.mime_type.startswith("video/"))
+async def private_video(message: Message, bot, settings: Settings) -> None:
+    """Turn a video sent by the owner into a round video note."""
+    if not is_owner(message.from_user.id if message.from_user else None, settings):
+        return
+    source = message.video or message.animation or message.document
+    # The cloud Bot API does not let bots download files above 20 MB.
+    if "api.telegram.org" in settings.bot_api_base_url and (source.file_size or 0) > 20 * 1024 * 1024:
+        await message.answer("Видео больше 20 МБ: Telegram не даёт боту его скачать. Обрежь или сожми.")
+        return
+    status = await message.answer("Делаю кружок…")
+    try:
+        with tempfile.TemporaryDirectory(prefix="ghostline-note-") as folder:
+            input_path = Path(folder) / "input"
+            output_path = Path(folder) / "note.mp4"
+            await bot.download(source, destination=input_path, timeout=300)
+            await asyncio.to_thread(media.make_video_note, input_path, output_path)
+            info = await asyncio.to_thread(media.probe, output_path)
+            if info is None:
+                raise RuntimeError("ffmpeg produced no video")
+            await message.answer_video_note(
+                FSInputFile(output_path),
+                duration=max(1, round(info["duration"])),
+                length=media.VIDEO_NOTE_SIZE,
+            )
+        if (getattr(source, "duration", None) or 0) > media.VIDEO_NOTE_MAX_SECONDS:
+            await message.answer("Кружок ограничен 60 секундами, поэтому взял первую минуту.")
+    except Exception:
+        log.exception("Could not make a video note")
+        await message.answer("Не получилось сделать кружок из этого видео.")
+    finally:
+        with suppress(Exception):
+            await status.delete()
+
+
 @router.message(F.chat.type == "private", F.text)
 async def private_text(message: Message, bot, settings: Settings) -> None:
     if not is_owner(message.from_user.id if message.from_user else None, settings):
@@ -385,7 +456,7 @@ async def private_text(message: Message, bot, settings: Settings) -> None:
         source = source_name(url)
         jobs[job_id] = DownloadJob(url, source=source)
         await message.answer(
-            "Выбери видео или только звук:",
+            "Выбери видео, кружок или только звук:",
             reply_markup=format_keyboard(job_id, source),
         )
         return

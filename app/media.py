@@ -58,3 +58,20 @@ def make_telegram_compatible(path: str | Path) -> Path | None:
         check=True, timeout=600,
     )
     return target
+
+
+VIDEO_NOTE_SIZE = 640
+VIDEO_NOTE_MAX_SECONDS = 60
+
+
+def make_video_note(source: Path, target: Path) -> None:
+    """Center-crop a video to a square and encode it as a Telegram video note."""
+    size = VIDEO_NOTE_SIZE
+    subprocess.run(
+        ["ffmpeg", "-y", "-loglevel", "error", "-i", str(source), "-t", str(VIDEO_NOTE_MAX_SECONDS),
+         "-map", "0:v:0", "-map", "0:a:0?",
+         "-vf", f"scale={size}:{size}:force_original_aspect_ratio=increase,crop={size}:{size},setsar=1",
+         "-c:v", "libx264", "-preset", "veryfast", "-crf", "26", "-maxrate", "1M", "-bufsize", "2M",
+         "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "96k", "-movflags", "+faststart", str(target)],
+        check=True, timeout=600,
+    )
