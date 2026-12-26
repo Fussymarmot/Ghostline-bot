@@ -14,6 +14,7 @@ from aiogram.types import (
     CallbackQuery,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    InputMediaPhoto,
     Message,
 )
 from aiogram.types.input_file import FSInputFile
@@ -114,6 +115,32 @@ def attribution(message: Message) -> str:
     return f'Отправил(а): <a href="{href}">{label}</a>'
 
 
+async def send_photo_post(bot, chat_id: int, paths: list[str], title: str, artist: str,
+                          caption: str | None, kwargs: dict) -> None:
+    photos = [path for path in paths if path.endswith(".jpg")]
+    # Telegram albums hold at most 10 items.
+    for start in range(0, len(photos), 10):
+        chunk = photos[start:start + 10]
+        first_caption = caption if start == 0 else None
+        if len(chunk) == 1:
+            await bot.send_photo(chat_id=chat_id, photo=FSInputFile(chunk[0]), caption=first_caption, **kwargs)
+            continue
+        album = [
+            InputMediaPhoto(media=FSInputFile(path), caption=first_caption if index == 0 else None)
+            for index, path in enumerate(chunk)
+        ]
+        await bot.send_media_group(chat_id=chat_id, media=album, **kwargs)
+    for path in paths:
+        if path.endswith(".mp3"):
+            await bot.send_audio(
+                chat_id=chat_id,
+                audio=FSInputFile(path, filename=f"{title}.mp3"),
+                title=title[:64],
+                performer=artist[:64],
+                **kwargs,
+            )
+
+
 async def start_download(
     bot,
     settings: Settings,
@@ -130,8 +157,11 @@ async def start_download(
     try:
         validate_url(url)
         temp, path, title, artist = await download_media(url, kind, quality, settings)
-        upload = FSInputFile(path, filename=f"{title}.{'mp4' if kind == 'video' else 'mp3'}")
         kwargs = {"business_connection_id": business_connection_id} if business_connection_id else {}
+        if isinstance(path, list):
+            await send_photo_post(bot, chat_id, path, title, artist, caption, kwargs)
+            return True
+        upload = FSInputFile(path, filename=f"{title}.{'mp4' if kind == 'video' else 'mp3'}")
         if kind == "video":
             info = await asyncio.to_thread(media.probe, path)
             if info:

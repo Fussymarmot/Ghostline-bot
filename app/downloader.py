@@ -68,6 +68,8 @@ def _download_tiktok_fallback(url: str, kind: str, quality: str, folder: Path, s
     except Exception as exc:
         logger.exception("TikWM fallback failed")
         raise DownloadError("Не получилось скачать файл. Проверь ссылку и доступность видео.") from exc
+    if isinstance(path, list):
+        return [str(item) for item in path], _safe_title(title), str(artist)
     if kind == "video":
         path = _finalize_tiktok_video(path, settings)
         if path is None:
@@ -82,6 +84,8 @@ def _finalize_tiktok_video(path: str | Path, settings: Settings) -> Path | None:
     except (subprocess.SubprocessError, OSError):
         logger.exception("Could not convert TikTok video")
         return None
+    if result is None:
+        logger.warning("No playable video in %s", Path(path).name)
     if result is not None and result.stat().st_size > settings.max_upload_mb * 1024 * 1024:
         raise DownloadError(f"Файл больше лимита {settings.max_upload_mb} МБ Telegram Bot API.")
     return result

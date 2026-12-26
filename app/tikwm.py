@@ -54,8 +54,30 @@ def _to_mp3(source: Path, cover: Path | None, target: Path, quality: str, title:
     subprocess.run(command, check=True, timeout=180)
 
 
-def download(url: str, kind: str, quality: str, folder: Path, max_bytes: int, proxy: str | None = None) -> tuple[Path, str, str]:
-    """Return (file path, title, artist)."""
+def _download_photos(ydl, images: list, audio_url: str | None, folder: Path, max_bytes: int) -> list[Path]:
+    """Download a photo post: JPEG images followed by the MP3 soundtrack, if available."""
+    paths = []
+    for index, image_url in enumerate(images):
+        source = folder / f"photo-{index:02}.source"
+        target = folder / f"photo-{index:02}.jpg"
+        _save(ydl, image_url, source, max_bytes)
+        subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(source), "-frames:v", "1",
+                        "-q:v", "2", str(target)], check=True, timeout=60)
+        paths.append(target)
+    if audio_url:
+        try:
+            source, target = folder / "sound.source", folder / "sound.mp3"
+            _save(ydl, audio_url, source, max_bytes)
+            subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(source), "-map", "0:a:0",
+                            "-c:a", "libmp3lame", "-b:a", "192k", str(target)], check=True, timeout=180)
+            paths.append(target)
+        except Exception:
+            logger.warning("Could not download the sound of a photo post", exc_info=True)
+    return paths
+
+
+def download(url: str, kind: str, quality: str, folder: Path, max_bytes: int, proxy: str | None = None) -> tuple[Path | list[Path], str, str]:
+    """Return (file path, title, artist). A photo post requested as video gives a list of paths."""
     opts = {"quiet": True, "no_warnings": True, "socket_timeout": 30}
     if proxy:
         opts["proxy"] = proxy
@@ -75,9 +97,13 @@ def download(url: str, kind: str, quality: str, folder: Path, max_bytes: int, pr
         artist = music_info.get("author") or (data.get("author") or {}).get("nickname") or "TikTok"
         stem = "tikwm-" + "".join(c for c in str(data.get("id", "")) if c.isdigit())
 
+        logger.info("TikWM result: photos=%d, duration=%s, video link=%s",
+                    len(data.get("images") or []), data.get("duration"), bool(data.get("play")))
+
         if kind == "video":
-            if data.get("images"):
-                raise TikWMError("photo post has no video")
+            if images := data.get("images"):
+                audio_url = data.get("music") or music_info.get("play")
+                return _download_photos(ydl, images, audio_url, folder, max_bytes), title, artist
             path = folder / f"{stem}.mp4"
             candidates = [data[key] for key in ("hdplay", "play") if data.get(key)]
             error: Exception = TikWMError("API returned no video link")
