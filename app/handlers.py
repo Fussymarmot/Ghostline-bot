@@ -21,7 +21,13 @@ from aiogram.types.input_file import FSInputFile
 
 from app import media
 from app.config import Settings
-from app.downloader import DownloadError, download_media, search_music, validate_url
+from app.downloader import (
+    YOUTUBE_REPLACEMENT_DIR,
+    DownloadError,
+    download_media,
+    search_music,
+    validate_url,
+)
 from app.storage import Storage
 
 router = Router()
@@ -174,6 +180,9 @@ async def start_download(
                 chat_id=chat_id, video=upload, caption=caption, supports_streaming=True, **kwargs
             )
         else:
+            if f"/{YOUTUBE_REPLACEMENT_DIR}/" in path.replace("\\", "/"):
+                note = "Трек взят с YouTube: на SoundCloud он недоступен."
+                caption = f"{caption}\n{note}" if caption else note
             await bot.send_audio(
                 chat_id=chat_id,
                 audio=upload,

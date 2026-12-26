@@ -10,7 +10,7 @@ from urllib.parse import urlparse
 import yt_dlp
 from yt_dlp.networking.impersonate import ImpersonateTarget
 
-from app import media, tikwm
+from app import media, soundcloud, tikwm
 from app.config import Settings
 
 logger = logging.getLogger(__name__)
@@ -23,6 +23,8 @@ def _browser_impersonation_opts() -> dict[str, ImpersonateTarget]:
         logger.warning("curl-cffi is not installed; downloading without Chrome impersonation")
         return {}
     return {"impersonate": ImpersonateTarget(client="chrome")}
+
+YOUTUBE_REPLACEMENT_DIR = "from-youtube"
 
 ALLOWED_HOSTS = (
     "youtube.com",
@@ -91,6 +93,28 @@ def _finalize_tiktok_video(path: str | Path, settings: Settings) -> Path | None:
     return result
 
 
+def _is_soundcloud(url: str) -> bool:
+    host = (urlparse(url).hostname or "").lower().rstrip(".")
+    return host == "soundcloud.com" or host.endswith(".soundcloud.com")
+
+
+def _download_from_youtube(url: str, quality: str, folder: Path, settings: Settings) -> tuple[str, str, str]:
+    unavailable = "SoundCloud не отдаёт этот трек целиком, а "
+    try:
+        found = soundcloud.find_on_youtube(url)
+    except Exception as exc:
+        logger.exception("YouTube replacement search failed")
+        raise DownloadError(unavailable + "поиск замены на YouTube не сработал.") from exc
+    if not found:
+        raise DownloadError(unavailable + "на YouTube не нашлось подходящего.")
+    youtube_url, title, artist = found
+    # The folder name tells the handler that the track was replaced.
+    target = folder / YOUTUBE_REPLACEMENT_DIR
+    target.mkdir()
+    path, _, _ = _download(youtube_url, "music", quality, str(target), settings)
+    return path, _safe_title(title), artist
+
+
 def _download(url: str, kind: str, quality: str, root: str, settings: Settings) -> tuple[str, str, str]:
     folder = Path(root)
     opts = {
@@ -148,6 +172,9 @@ def _download(url: str, kind: str, quality: str, root: str, settings: Settings) 
     try:
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(url, download=True)
+            # Paid tracks often give only a 30-second preview instead of an error.
+            if _is_soundcloud(url) and "preview" in str(info.get("format_id")):
+                raise RuntimeError("SoundCloud offers only a preview of this track")
             downloads = info.get("requested_downloads") or []
             filename = (downloads[-1].get("filepath") if downloads else None) or ydl.prepare_filename(info)
             if kind == "music":
@@ -179,6 +206,9 @@ def _download(url: str, kind: str, quality: str, root: str, settings: Settings) 
             logger.info("Trying TikWM fallback for TikTok")
             return _download_tiktok_fallback(url, kind, quality, folder, settings)
         message = str(exc)
+        if _is_soundcloud(url) and "/sets/" not in url and "ffmpeg" not in message.lower():
+            logger.info("Looking for a YouTube replacement")
+            return _download_from_youtube(url, quality, folder, settings)
         if "ffmpeg" in message.lower():
             raise DownloadError("Не найден FFmpeg. Установи ffmpeg и проверь, что он доступен в PATH.") from exc
         if "too large" in message.lower() or "filesize" in message.lower():
