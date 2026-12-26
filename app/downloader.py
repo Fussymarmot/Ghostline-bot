@@ -7,19 +7,20 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 import yt_dlp
+from yt_dlp.networking.impersonate import ImpersonateTarget
 
 from app.config import Settings
 
 logger = logging.getLogger(__name__)
 
 
-def _browser_impersonation_opts() -> dict[str, str]:
+def _browser_impersonation_opts() -> dict[str, ImpersonateTarget]:
     # curl-cffi is an optional yt-dlp dependency. Keep the previous downloader
     # behavior if a deployment has not installed the updated requirements yet.
     if importlib.util.find_spec("curl_cffi") is None:
         logger.warning("curl-cffi is not installed; downloading without Chrome impersonation")
         return {}
-    return {"impersonate": "chrome"}
+    return {"impersonate": ImpersonateTarget(client="chrome")}
 
 ALLOWED_HOSTS = (
     "youtube.com",
