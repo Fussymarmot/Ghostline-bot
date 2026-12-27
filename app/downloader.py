@@ -39,6 +39,22 @@ class DownloadError(Exception):
     pass
 
 
+class _SizeWatcher:
+    """yt-dlp only logs a message when it skips a file over max_filesize, so catch it."""
+
+    too_large = False
+
+    def debug(self, message: str) -> None:
+        if "larger than max-filesize" in message:
+            self.too_large = True
+
+    def warning(self, message: str) -> None:
+        logger.warning(message)
+
+    def error(self, message: str) -> None:
+        logger.error(message)
+
+
 def validate_url(url: str) -> str:
     value = url.strip().strip("<>")
     parsed = urlparse(value)
@@ -117,7 +133,9 @@ def _download_from_youtube(url: str, quality: str, folder: Path, settings: Setti
 
 def _download(url: str, kind: str, quality: str, root: str, settings: Settings) -> tuple[str, str, str]:
     folder = Path(root)
+    watcher = _SizeWatcher()
     opts = {
+        "logger": watcher,
         "outtmpl": str(folder / "%(title).120B [%(id)s].%(ext)s"),
         "noplaylist": True,
         "quiet": True,
@@ -175,6 +193,9 @@ def _download(url: str, kind: str, quality: str, root: str, settings: Settings) 
             # Paid tracks often give only a 30-second preview instead of an error.
             if _is_soundcloud(url) and "preview" in str(info.get("format_id")):
                 raise RuntimeError("SoundCloud offers only a preview of this track")
+            # What is left in the folder is a cover or a lone audio stream, not the result.
+            if watcher.too_large:
+                raise DownloadError(f"Источник превышает лимит {settings.max_upload_mb} МБ.")
             downloads = info.get("requested_downloads") or []
             filename = (downloads[-1].get("filepath") if downloads else None) or ydl.prepare_filename(info)
             if kind == "music":

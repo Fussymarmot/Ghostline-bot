@@ -280,7 +280,8 @@ async def handle_business_link(message: Message, bot, settings: Settings, url: s
         kind,
         "best" if kind == "video" else "320",
         message.chat.id,
-        caption=attribution(message),
+        # Business messages are sent in the owner's name, so don't credit the owner.
+        caption=None if message.from_user and is_owner(message.from_user.id, settings) else attribution(message),
         business_connection_id=connection_id,
     )
     if not sent:
@@ -496,12 +497,30 @@ async def business_connection_update(event: BusinessConnection, settings: Settin
     log.info("Business connection %s enabled=%s", event.id, event.is_enabled)
 
 
+async def ensure_business_connection(bot, connection_id: str, settings: Settings, storage: Storage) -> bool:
+    """Check the connection, asking Telegram about it if the database has never seen it.
+
+    The business_connection update arrives only when the bot is connected or its rights
+    change, so it is missing after a database reset or a move to another server.
+    """
+    if not await storage.is_known(connection_id):
+        try:
+            connection = await bot.get_business_connection(connection_id)
+        except Exception:
+            log.exception("Could not get Business connection %s", connection_id)
+            return False
+        await business_connection_update(connection, settings, storage)
+    return await storage.is_enabled(connection_id, settings.owner_id)
+
+
 @router.business_message(F.text | F.caption)
 async def business_message(message: Message, bot, settings: Settings, storage: Storage) -> None:
     connection_id = message.business_connection_id
-    if not connection_id or not await storage.is_enabled(connection_id, settings.owner_id):
-        return
     url = find_supported_url(message.text or message.caption or "")
-    if url:
-        await handle_business_link(message, bot, settings, url)
+    if not connection_id or not url:
+        return
+    if not await ensure_business_connection(bot, connection_id, settings, storage):
+        log.warning("Link ignored: Business connection %s is disabled or belongs to another user", connection_id)
+        return
+    await handle_business_link(message, bot, settings, url)
 

@@ -46,6 +46,13 @@ class Storage:
             ) as cursor:
                 return await cursor.fetchone() is not None
 
+    async def is_known(self, connection_id: str) -> bool:
+        async with aiosqlite.connect(self.path) as db:
+            async with db.execute(
+                "SELECT 1 FROM business_connections WHERE connection_id=?", (connection_id,)
+            ) as cursor:
+                return await cursor.fetchone() is not None
+
     async def set_chat(self, chat_id: int, title: str, enabled: bool) -> None:
         async with aiosqlite.connect(self.path) as db:
             await db.execute(
